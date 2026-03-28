@@ -519,8 +519,13 @@ private var mouseTargetIsLeft: Bool = false  // 是否监听左键（左键事�
 private var mouseLock = NSLock()
 private var btnIsDown = false
 private var btnLongPressFired = false
+private var btnMoved = false                      // 是否检测到位移（超过阈值）
 private var btnTimer: DispatchWorkItem? = nil
-private var storedMouseDownEvent: CGEvent? = nil // 存储原始 mouseDown 用于重放
+private var storedMouseDownEvent: CGEvent? = nil  // 存储原始 mouseDown 用于重放
+private var storedMouseDownLocation: CGPoint = .zero // 按下时的鼠标位置
+
+// 左键长按位移阈值（5px，平方值避免 sqrt）
+private let MOUSE_MOVE_THRESHOLD_SQ: Double = 25.0
 
 private let mouseTimerQueue = DispatchQueue(label: "com.ztools.mouse.timer", qos: .userInteractive)
 
@@ -571,6 +576,48 @@ func mouseEventTapHandler(_ proxy: CGEventTapProxy, _ type: CGEventType, _ event
         }
     }
 
+    // ── 左键拖拽检测（位移超阈值则取消长按，恢复拖拽行为）──
+    if mouseTargetIsLeft && type == .leftMouseDragged {
+        mouseLock.lock()
+        let isDown = btnIsDown
+        let moved = btnMoved
+        let downLocation = storedMouseDownLocation
+        let storedDown = storedMouseDownEvent
+        mouseLock.unlock()
+
+        guard isDown else { return Unmanaged.passUnretained(event) }
+
+        if moved {
+            // 已进入拖拽模式，放行后续拖拽事件
+            return Unmanaged.passUnretained(event)
+        }
+
+        // 计算位移（平方，避免 sqrt）
+        let loc = event.location
+        let dx = loc.x - downLocation.x
+        let dy = loc.y - downLocation.y
+
+        if dx * dx + dy * dy > MOUSE_MOVE_THRESHOLD_SQ {
+            // 超过阈值：取消长按计时器，切换到拖拽模式
+            mouseLock.lock()
+            btnTimer?.cancel()
+            btnTimer = nil
+            btnMoved = true
+            mouseLock.unlock()
+
+            // 重放被拦截的 mouseDown，让系统正常处理后续拖拽
+            if let downEvent = storedDown {
+                downEvent.setIntegerValueField(.eventSourceUserData, value: MOUSE_REPLAY_MARKER)
+                downEvent.post(tap: .cgSessionEventTap)
+            }
+            // 放行当前拖拽事件（mouseDown 已重放，拖拽可以正常工作）
+            return Unmanaged.passUnretained(event)
+        }
+
+        // 未超过阈值，拦截拖拽（防止长按触发前产生微小拖拽）
+        return nil
+    }
+
     // 非目标事件，放行
     if !isTargetDown && !isTargetUp {
         return Unmanaged.passUnretained(event)
@@ -581,13 +628,15 @@ func mouseEventTapHandler(_ proxy: CGEventTapProxy, _ type: CGEventType, _ event
         mouseLock.lock()
         btnIsDown = true
         btnLongPressFired = false
+        btnMoved = false
         storedMouseDownEvent = event.copy()
+        storedMouseDownLocation = event.location
         btnTimer?.cancel()
 
         if mouseIsLongPress {
             let timer = DispatchWorkItem {
                 mouseLock.lock()
-                guard btnIsDown else {
+                guard btnIsDown && !btnMoved else {
                     mouseLock.unlock()
                     return
                 }
@@ -607,11 +656,13 @@ func mouseEventTapHandler(_ proxy: CGEventTapProxy, _ type: CGEventType, _ event
         mouseLock.lock()
         let wasDown = btnIsDown
         let longPressFired = btnLongPressFired
+        let wasMoved = btnMoved
         let storedDown = storedMouseDownEvent
         btnTimer?.cancel()
         btnTimer = nil
         btnIsDown = false
         btnLongPressFired = false
+        btnMoved = false
         storedMouseDownEvent = nil
         mouseLock.unlock()
 
@@ -620,11 +671,14 @@ func mouseEventTapHandler(_ proxy: CGEventTapProxy, _ type: CGEventType, _ event
         }
 
         if mouseIsLongPress {
-            if longPressFired {
+            if wasMoved {
+                // 拖拽模式：mouseDown 已在拖拽检测时重放，直接放行 mouseUp
+                return Unmanaged.passUnretained(event)
+            } else if longPressFired {
                 // 长按已触发回调，吞掉 mouseUp
                 return nil
             } else {
-                // 未达到长按阈值，重放原始 mouseDown + mouseUp（恢复默认行为）
+                // 未达到长按阈值，重放原始 mouseDown + mouseUp（恢复普通点击行为）
                 if let downEvent = storedDown {
                     downEvent.setIntegerValueField(.eventSourceUserData, value: MOUSE_REPLAY_MARKER)
                     downEvent.post(tap: .cgSessionEventTap)
@@ -707,7 +761,8 @@ public func startMouseMonitor(_ buttonType: UnsafePointer<CChar>?, _ longPressMs
         var eventMask: CGEventMask = 0
         if mouseTargetIsLeft {
             eventMask = (1 << CGEventType.leftMouseDown.rawValue) |
-                        (1 << CGEventType.leftMouseUp.rawValue)
+                        (1 << CGEventType.leftMouseUp.rawValue) |
+                        (1 << CGEventType.leftMouseDragged.rawValue)
         } else if mouseTargetIsRight {
             eventMask = (1 << CGEventType.rightMouseDown.rawValue) |
                         (1 << CGEventType.rightMouseUp.rawValue)
@@ -761,13 +816,14 @@ public func stopMouseMonitor() {
     mouseLock.lock()
     btnTimer?.cancel()
     btnTimer = nil
-    // 如果有未完成的按下事件，重放它以恢复默认行为
-    if btnIsDown, let storedDown = storedMouseDownEvent {
+    // 如果有未完成的按下事件且尚未进入拖拽模式，重放它以恢复默认行为
+    if btnIsDown && !btnMoved, let storedDown = storedMouseDownEvent {
         storedDown.setIntegerValueField(.eventSourceUserData, value: MOUSE_REPLAY_MARKER)
         storedDown.post(tap: .cgSessionEventTap)
     }
     btnIsDown = false
     btnLongPressFired = false
+    btnMoved = false
     storedMouseDownEvent = nil
     mouseLock.unlock()
 
